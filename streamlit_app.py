@@ -76,6 +76,24 @@ def builtin_mark(answer, q):
                 "misconception": "No listed misconception detected in this answer.",
                 "decision": "Reinforce", "review": True
             }
+        # Award 3 only when the answer develops the political allegory,
+        # explains the reversal/betrayal of equality, and links it to abuse of power.
+        developed_allegory = (
+            "russian revolution" in a
+            and any(term in a for term in ["allegory", "farm as an allegory", "farm represents"])
+            and any(term in a for term in ["equality", "equal"])
+            and any(term in a for term in ["authoritarian", "dictatorship", "dictator", "totalitarian"])
+            and any(term in a for term in ["abuse their power", "abuse of power", "exploit", "exploiting"])
+        )
+        if found["power_and_inequality"] and developed_allegory:
+            return {
+                "score": 3, "confidence": "Medium",
+                "reason": "The answer explains the farm allegory, links it to the Russian Revolution, and develops how a promise of equality can give way to authoritarian abuse of power.",
+                "strengths": "Connects the Russian Revolution allegory to the failure of equality and the exploitation of power by leaders.",
+                "gaps": "For an even stronger response, support the explanation with a precise example from the novel.",
+                "misconception": "No listed misconception detected in this answer.",
+                "decision": "Advance", "review": True
+            }
         if found["power_and_inequality"] and (found["political_purpose"] or found["allegory_and_method"]):
             return {
                 "score": 2, "confidence": "Low",
