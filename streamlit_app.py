@@ -32,6 +32,59 @@ def builtin_mark(answer, q):
     target = str(q.get("What a strong answer should show", ""))
     guidance = str(q.get("Evidence / marking guidance", ""))
     misconception = str(q.get("Possible misconception / vocabulary", ""))
+    # Question-specific accepted evidence patterns, calibrated against the workbook.
+    # These are conservative concept cues, not a claim of full semantic understanding.
+    if q.get("Question ID") == "AF01-Q1":
+        a = norm(answer)
+        misconception_phrases = [
+            "liked animals", "only a story about farm animals",
+            "just a story about animals", "because he liked animals"
+        ]
+        if any(phrase in a for phrase in misconception_phrases):
+            return {
+                "score": 0, "confidence": "High",
+                "reason": "The answer repeats the misconception that the novel is simply about animals, rather than explaining Orwell's purpose.",
+                "strengths": "No evidence of Orwell's wider purpose has been demonstrated.",
+                "gaps": "Explain how Orwell uses the farm to explore power, hierarchy and abuse of power; a stronger answer also links this to authoritarian rule or the Russian Revolution allegory.",
+                "misconception": "The novel is only a story about farm animals.",
+                "decision": "Relearn", "review": True
+            }
+        concepts = {
+            "power_and_inequality": [
+                "powerful", "power", "more powerful", "take control",
+                "control", "unfairly", "unfair", "inequality", "unequal",
+                "treating the other animals", "treat others", "abuse of power",
+                "hierarchy", "oppress", "exploiting", "exploit"
+            ],
+            "political_purpose": [
+                "authoritarian", "dictator", "dictatorship", "russian revolution",
+                "communism", "totalitarian", "revolution", "political",
+                "corrupt", "leaders", "rulers", "government"
+            ],
+            "allegory_and_method": [
+                "allegory", "represents", "symbolises", "symbolizes",
+                "farm represents", "animals represent", "uses animals to show"
+            ]
+        }
+        found = {name: any(term in a for term in terms) for name, terms in concepts.items()}
+        if found["power_and_inequality"] and not found["political_purpose"] and not found["allegory_and_method"]:
+            return {
+                "score": 1, "confidence": "Medium",
+                "reason": "The answer identifies unequal power or unfair treatment, which is relevant to Orwell's purpose, but does not yet explain the wider political purpose or how the allegory communicates it.",
+                "strengths": "Recognises that some characters gain power and treat others unfairly.",
+                "gaps": "Develop the explanation by linking the pigs' behaviour to authoritarian rule, the abuse of power, or the Russian Revolution allegory.",
+                "misconception": "No listed misconception detected in this answer.",
+                "decision": "Reinforce", "review": True
+            }
+        if found["power_and_inequality"] and (found["political_purpose"] or found["allegory_and_method"]):
+            return {
+                "score": 2, "confidence": "Low",
+                "reason": "The answer connects power or inequality with a wider political idea or allegorical method. A teacher should check the accuracy and development of the explanation.",
+                "strengths": "Identifies power and makes a relevant wider political or allegorical connection.",
+                "gaps": "Develop how Orwell communicates these ideas through the farm story and support the explanation with precise detail.",
+                "misconception": "No listed misconception detected in this answer.",
+                "decision": "Reinforce", "review": True
+            }
     at = meaningful_tokens(answer)
     tt = meaningful_tokens(target)
     gt = meaningful_tokens(guidance)
@@ -44,9 +97,15 @@ def builtin_mark(answer, q):
     flagged = mis_overlap >= 0.24 and target_overlap < 0.28
     coverage = 0.72 * target_overlap + 0.28 * guidance_overlap
     if flagged:
-        score, confidence = 0, "Medium"
-        reason = "The answer appears to repeat or align with a misconception listed in the assessment guidance."
-        decision = "Relearn"
+        # A detected misconception must not also be presented as positive evidence.
+        return {
+            "score": 0, "confidence": "Medium",
+            "reason": "The answer appears to repeat or align with a misconception listed in the assessment guidance. Mentioning related topic words is not evidence that the learning objective has been understood.",
+            "strengths": "No secure evidence of the target learning has been identified.",
+            "gaps": "Revisit the expected learning: " + target,
+            "misconception": "The answer appears to align with this misconception: " + misconception,
+            "decision": "Relearn", "review": True
+        }
     elif words < 5:
         score, confidence = (1 if target_overlap > 0 else 0), "Low"
         reason = "The answer is very brief, so there is not enough written evidence to confirm understanding."
