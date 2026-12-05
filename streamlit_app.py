@@ -146,22 +146,60 @@ def builtin_mark(answer, q):
     }
 
 def ai_mark(answer, q, api_key):
+    """Assess the response against this question's supplied criteria and rubric."""
     import requests
-    prompt = f"""You are a careful secondary-school English assessment marker. Mark the student's answer using ONLY the supplied assessment criteria. Do not require exact wording. Reward valid equivalent interpretations. Do not invent evidence. If ambiguous, be cautious and flag teacher review.
-Question: {q.get('Draft assessment question (not Oak original)','')}
-Learning outcome: {q.get('Oak pupil learning outcome','')}
-Strong answer should show: {q.get('What a strong answer should show','')}
-Evidence / marking guidance: {q.get('Evidence / marking guidance','')}
-Possible misconception: {q.get('Possible misconception / vocabulary','')}
-Provisional rubric: {q.get('Provisional scoring guidance','')}
-Student answer: {answer}
-Return ONLY valid JSON with keys score (integer 0-3), confidence (High/Medium/Low), reason, strengths, gaps, misconception, decision (Advance/Reinforce/Relearn/Teacher review), review (boolean).
-Score meanings: 0 no valid evidence; 1 partial; 2 secure on target; 3 clear developed response. A score of 2 or 3 must be supported by actual answer evidence. Flag review for ambiguous, very short, off-topic, or potentially nuanced answers."""
+
+    prompt = f"""You are a careful marker for a Year 10 Edexcel English assessment.
+
+Your task is to judge the student's actual understanding, not to count matching words.
+Use ONLY the question-specific information supplied below. Do not invent criteria,
+facts, quotations or evidence. Accept accurate equivalent wording and interpretations.
+
+QUESTION ID: {q.get('Question ID','')}
+QUESTION: {q.get('Draft assessment question (not Oak original)','')}
+LEARNING OUTCOME: {q.get('Oak pupil learning outcome','')}
+WHAT A STRONG ANSWER SHOULD SHOW: {q.get('What a strong answer should show','')}
+EVIDENCE / MARKING GUIDANCE: {q.get('Evidence / marking guidance','')}
+POSSIBLE MISCONCEPTION / VOCABULARY: {q.get('Possible misconception / vocabulary','')}
+QUESTION-SPECIFIC PROVISIONAL SCORING GUIDANCE: {q.get('Provisional scoring guidance','')}
+FOLLOW-UP / TEACHER NOTE: {q.get('Follow-up probe / teacher note','')}
+
+STUDENT ANSWER:
+{answer}
+
+SCORING INSTRUCTIONS:
+- Apply the question-specific scoring guidance above before the general score descriptions.
+- 0: no valid evidence of the target learning.
+- 1: partial, basic, vague or incomplete evidence; do not award 2 merely for using topic vocabulary.
+- 2: the answer meets the question's stated secure criteria accurately.
+- 3: the answer meets the question's stated developed criteria; development must be visible in the reasoning, not just length.
+- Explain which parts of the answer demonstrate each relevant criterion. If a criterion is not met, say so.
+- Do not require examples, context or quotations unless the supplied criteria require them.
+- Do not penalise a valid answer for using different wording.
+- If the answer is ambiguous or the criteria do not clearly support a score, use cautious judgement and flag teacher review.
+- This is provisional assessment, not an independent mastery decision. Always set review=true.
+
+Return ONLY valid JSON with exactly these keys:
+score (integer 0-3),
+confidence ("High", "Medium", or "Low"),
+reason (brief explanation of why this score fits the question-specific rubric),
+strengths (specific evidence from the student's answer, or state that none is demonstrated),
+gaps (the most important missing criterion or next improvement),
+criterion_evidence (briefly map the student's actual wording/ideas to the relevant criteria and identify criteria not yet met),
+misconception (identified misconception, or "No listed misconception detected."),
+decision ("Advance", "Reinforce", "Relearn", or "Teacher review"),
+review (boolean, must be true).
+
+Be honest about uncertainty. Never claim the student demonstrated an idea that is not present in the answer."""
     response = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={"model": "gpt-4o-mini", "temperature": 0, "response_format": {"type": "json_object"},
-              "messages": [{"role": "system", "content": "Return strict JSON only."}, {"role": "user", "content": prompt}]},
+        json={"model": "gpt-4o-mini", "temperature": 0,
+              "response_format": {"type": "json_object"},
+              "messages": [
+                  {"role": "system", "content": "You are a rigorous, fair assessment marker. Return strict JSON only."},
+                  {"role": "user", "content": prompt}
+              ]},
         timeout=60
     )
     response.raise_for_status()
@@ -171,9 +209,13 @@ Score meanings: 0 no valid evidence; 1 partial; 2 secure on target; 3 clear deve
     result.setdefault("reason", "No explanation returned.")
     result.setdefault("strengths", "")
     result.setdefault("gaps", "")
-    result.setdefault("misconception", "")
+    result.setdefault("criterion_evidence", "No criterion-level explanation returned; teacher review required.")
+    result.setdefault("misconception", "Not assessed.")
     result.setdefault("decision", "Teacher review")
-    result.setdefault("review", True)
+    # AI scores are provisional. A human must confirm them before progression.
+    result["review"] = True
+    if result["score"] >= 2 and result["confidence"] == "Low":
+        result["decision"] = "Teacher review"
     return result
 
 def get_api_key():
@@ -190,7 +232,7 @@ st.caption("Animal Farm • 26 lessons • 131 draft assessment questions")
 st.info("Pilot notice: student answers are not stored in a secure permanent database. Use test codes only, not student names or sensitive information. Download results and store them securely.")
 
 api_key = get_api_key()
-mode_options = ["Built-in marking (no API)"]
+mode_options = ["Built-in keyword screening (no API)"]
 if api_key:
     mode_options.append("OpenAI AI marking (API connected)")
 else:
@@ -202,13 +244,13 @@ with st.sidebar:
     st.subheader("Marking mode")
     selected_mode = st.radio("How should answers be marked?", mode_options, index=0)
     if not api_key:
-        st.caption("To enable AI mode later, add OPENAI_API_KEY in Streamlit app Secrets. The built-in mode works without it.")
+        st.caption("To enable criteria-based AI marking, add OPENAI_API_KEY in Streamlit app Secrets. The built-in keyword screen is only a basic practice aid.")
     else:
-        st.success("OpenAI key detected. AI marking is available.")
+        st.success("OpenAI key detected. Criteria-based AI marking is available; scores still require teacher review.")
 
 if page == "Student assessment":
     st.header("Student assessment")
-    st.write("Complete a question set. The app will mark submitted answers using the selected marking mode.")
+    st.write("Complete a question set. Choose criteria-based AI marking for written-answer interpretation. Built-in keyword screening is only a basic fallback.")
     code = st.text_input("Student code (use a test code, not a real name)", placeholder="e.g. TEST001")
     lesson_names = [f"Lesson {x['order']}: {x['title']}" for x in LESSONS]
     chosen = st.selectbox("Choose a lesson", lesson_names)
@@ -237,7 +279,7 @@ if page == "Student assessment":
                         method = "OpenAI AI"
                     except Exception as e:
                         mark = builtin_mark(answer, q)
-                        mark["reason"] += " AI marking failed, so the built-in marker was used."
+                        mark["reason"] += " AI marking failed, so keyword screening was used instead; this result is not a semantic assessment."
                         mark["review"] = True
                         method = "Built-in fallback"
                 else:
@@ -251,6 +293,7 @@ if page == "Student assessment":
                     "stage": q["Question purpose / stage"], "answer": answer,
                     "score": mark["score"], "confidence": mark["confidence"], "reason": mark["reason"],
                     "strengths": mark["strengths"], "gaps": mark["gaps"],
+                    "criterion_evidence": mark.get("criterion_evidence", ""),
                     "misconception": mark["misconception"], "decision": mark["decision"],
                     "teacher_review": mark["review"], "marking_method": method
                 })
@@ -264,6 +307,8 @@ if page == "Student assessment":
                 st.write("**Why this score:**", r["reason"])
                 st.write("**What you showed:**", r["strengths"])
                 st.write("**What to work on:**", r["gaps"])
+                if r.get("criterion_evidence"):
+                    st.write("**Criteria check:**", r["criterion_evidence"])
                 st.write("**Misconception check:**", r["misconception"])
                 st.write("**Confidence:**", r["confidence"])
                 if r["teacher_review"]:
@@ -296,7 +341,7 @@ elif page == "Teacher review and marking":
                     m = builtin_mark(answer, q); method = "Built-in rules"
                 item = row.to_dict()
                 item.update({"score": m["score"], "confidence": m["confidence"], "reason": m["reason"],
-                             "strengths": m["strengths"], "gaps": m["gaps"], "misconception": m["misconception"],
+                             "strengths": m["strengths"], "gaps": m["gaps"], "criterion_evidence": m.get("criterion_evidence", ""), "misconception": m["misconception"],
                              "decision": m["decision"], "teacher_review": m["review"], "marking_method": method})
                 marked.append(item)
             if marked:
@@ -304,7 +349,7 @@ elif page == "Teacher review and marking":
                 st.dataframe(out[["student_code","question_id","answer","score","confidence","decision","teacher_review"]], use_container_width=True)
                 st.download_button("Download automatically marked CSV", out.to_csv(index=False).encode("utf-8-sig"),
                                    file_name="animal_farm_teacher_marked.csv", mime="text/csv")
-                st.caption("Please review all low-confidence or flagged answers before using scores to make progression decisions.")
+                st.caption("All AI scores are provisional and flagged for teacher review. Do not use an automatic score alone to decide mastery or progression.")
             else:
                 st.error("No question IDs in the uploaded file matched this assessment bank.")
         else:
@@ -315,7 +360,7 @@ else:
     st.write("This pilot contains the 26 Animal Farm lessons and 131 draft assessment questions from the supplied workbook.")
     st.write("The questions are draft assessments based on curriculum material; they are not original Oak assessment questions.")
     st.subheader("Two marking modes")
-    st.markdown("- **Built-in mode:** no API key or extra AI service required. Uses conservative criteria-guided text checks and should be treated as a screening aid, not reliable semantic marking.\n- **OpenAI mode:** optional API-powered interpretation of the student's answer against the same criteria. Requires an OpenAI API key and may incur API charges.")
+    st.markdown("- **Built-in keyword screening:** no API key required. Uses word/phrase rules and is not reliable for judging meaning or mastery. Treat it as a practice aid only.\\n- **Criteria-based AI marking:** uses each question's own learning outcome, strong-answer guidance, evidence guidance, misconception notes and 0–3 scoring guidance. Requires an OpenAI API key and may incur API charges. AI scores remain provisional and require teacher review.")
     st.subheader("Provisional scoring guide")
     for score, desc in SCORE_GUIDE.items():
         st.write(f"**{score}/3:** {desc}")
