@@ -237,26 +237,17 @@ try:
 except Exception:
     oak_api_key = os.environ.get("OAK_API_KEY", "")
 oak_data, oak_error = None, ""
-if st.sidebar.button("Refresh Oak curriculum data"):
-    fetch_oak_curriculum.clear()
-if oak_api_key:
-    try:
-        with st.spinner("Connecting to Oak: verifying the Year 10 Edexcel unit and retrieving all 26 lesson summaries..."):
-            oak_data = fetch_oak_curriculum(oak_api_key)
-    except Exception as exc:
-        oak_error = f"{type(exc).__name__}: {exc}"
-
+# Keep Oak diagnostics immediately below the refresh control so they are visible
+# on an iPad without needing to scroll the sidebar past the navigation section.
 with st.sidebar:
-    st.header("Navigation")
-    page = st.radio("Choose a section", ["Student assessment", "Teacher review and marking", "About this pilot"])
-    st.divider()
-    st.subheader("AI marking")
-    if not api_key:
-        st.error("OPENAI_API_KEY is missing from this app's Streamlit Secrets.")
-    else:
-        st.success("OpenAI API key is present. A successful marking request still depends on available API billing and quota.")
-    st.caption("AI marking only. No keyword or rule-based score fallback is used.")
-    st.divider()
+    if st.button("Refresh Oak curriculum data"):
+        fetch_oak_curriculum.clear()
+    if oak_api_key:
+        try:
+            with st.spinner("Connecting to Oak and retrieving lesson summaries..."):
+                oak_data = fetch_oak_curriculum(oak_api_key)
+        except Exception as exc:
+            oak_error = f"{type(exc).__name__}: {exc}"
     st.subheader("Oak curriculum connection")
     if oak_data:
         st.success(f"Oak unit verified: {OAK_UNIT}")
@@ -267,13 +258,23 @@ with st.sidebar:
             st.warning("Some workbook lesson slugs were not present in the live Oak lesson list: " + ", ".join(oak_data["missing_from_api"]))
         if oak_data["errors"]:
             st.warning(f"{len(oak_data['errors'])} lesson summaries could not be retrieved.")
-            with st.expander("Oak summary retrieval details"):
+            with st.expander("Oak summary retrieval details", expanded=True):
                 for error in oak_data["errors"]:
                     st.write(error)
     elif oak_error:
         st.error(f"Oak API connection failed: {oak_error}")
     else:
-        st.warning("OAK_API_KEY is missing. Add it to the main app's Streamlit Secrets.")
+        st.error("OAK_API_KEY was not found by the running app. Check the main app's Streamlit Secrets.")
+    st.divider()
+    st.header("Navigation")
+    page = st.radio("Choose a section", ["Student assessment", "Teacher review and marking", "About this pilot"])
+    st.divider()
+    st.subheader("AI marking")
+    if not api_key:
+        st.error("OPENAI_API_KEY is missing from this app's Streamlit Secrets.")
+    else:
+        st.success("OpenAI API key is present. A successful marking request still depends on available API billing and quota.")
+    st.caption("AI marking only. No keyword or rule-based score fallback is used.")
 
 if page == "Student assessment":
     st.header("Student assessment")
