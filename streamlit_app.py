@@ -301,6 +301,48 @@ def get_api_key():
 def make_csv(rows):
     return pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig")
 
+
+
+def build_outcome_evidence(dataframe):
+    """Summarise saved marked responses by student and learning outcome.
+    This is an evidence overview, not an automatic mastery judgement.
+    """
+    required = {"student_code", "learning_outcome", "question_id", "score"}
+    missing = required - set(dataframe.columns)
+    if missing:
+        raise ValueError("Missing required columns: " + ", ".join(sorted(missing)))
+    df = dataframe.copy()
+    df["score"] = pd.to_numeric(df["score"], errors="coerce")
+    df = df.dropna(subset=["score"])
+    df = df[(df["score"] >= 0) & (df["score"] <= 3)]
+    if df.empty:
+        return pd.DataFrame()
+    group_cols = ["student_code", "learning_outcome"]
+    if "lesson_order" in df.columns:
+        group_cols.insert(1, "lesson_order")
+    aggregations = {
+        "responses_recorded": ("question_id", "count"),
+        "distinct_questions": ("question_id", "nunique"),
+        "mean_score_out_of_3": ("score", "mean"),
+        "lowest_score": ("score", "min"),
+        "highest_score": ("score", "max"),
+    }
+    if "misconception" in df.columns:
+        aggregations["misconceptions_recorded"] = (
+            "misconception",
+            lambda values: " | ".join(dict.fromkeys(
+                str(v).strip() for v in values
+                if str(v).strip() and str(v).strip().lower() not in {"none", "no misconception", "n/a"}
+            ))
+        )
+    if "timestamp" in df.columns:
+        aggregations["latest_evidence"] = ("timestamp", "max")
+    summary = df.groupby(group_cols, dropna=False).agg(**aggregations).reset_index()
+    summary["evidence_coverage"] = summary["distinct_questions"].apply(
+        lambda n: "One question represented" if n == 1 else "Evidence from multiple questions"
+    )
+    return summary
+
 # Validate that the embedded assessment bank still matches the supplied 135-question workbook.
 _question_ids = [q.get("Question ID") for q in QUESTIONS]
 _lesson_orders = {lesson.get("order") for lesson in LESSONS}
@@ -489,6 +531,39 @@ elif page == "Teacher review and marking":
                 st.error("No question IDs in the uploaded file matched this assessment bank.")
         else:
             st.error("This CSV needs question_id and answer columns. Upload the marked results CSV from the student page.")
+
+
+    st.divider()
+    st.subheader("Learning-outcome evidence overview")
+    st.write(
+        "Upload previously downloaded marked-results CSV files to combine evidence by student and "
+        "learning outcome. This reports coverage and score patterns; it does not declare mastery."
+    )
+    evidence_upload = st.file_uploader(
+        "Upload saved marked-results CSV", type=["csv"], key="saved_evidence_csv"
+    )
+    if evidence_upload is not None:
+        try:
+            evidence_df = pd.read_csv(evidence_upload).fillna("")
+            evidence_summary = build_outcome_evidence(evidence_df)
+            if evidence_summary.empty:
+                st.warning("No valid scored responses (0–3) were found in this file.")
+            else:
+                st.dataframe(evidence_summary, use_container_width=True)
+                st.download_button(
+                    "Download learning-outcome evidence summary",
+                    evidence_summary.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="animal_farm_learning_outcome_evidence.csv",
+                    mime="text/csv",
+                    key="download_outcome_evidence"
+                )
+                st.caption(
+                    "Use the student code consistently across exports. Combine saved marked-results "
+                    "files by uploading a single merged CSV. Teacher review remains necessary; "
+                    "multiple responses alone do not prove secure or retained mastery."
+                )
+        except Exception as exc:
+            st.error(f"Could not build the evidence overview: {type(exc).__name__}: {exc}")
 
 else:
     st.header("About this pilot")
