@@ -55,14 +55,21 @@ def fetch_oak_curriculum(api_key):
         str(x.get("slug") or x.get("unitSlug") or x.get("unit_slug") or "")
         for x in unit_records if isinstance(x, dict)
     }
+    # Do not stop here if the sequence-units response cannot be matched locally.
+    # The lesson endpoint is the authoritative check for this known unit slug. Oak's
+    # sequence response can include nested structures that vary by programme; a
+    # parsing mismatch must not prevent a direct lesson lookup.
+    unit_verified = OAK_UNIT in unit_slugs
+    unit_lookup_note = ""
     if not unit_records:
-        raise RuntimeError(
-            "The Year 10 Edexcel units endpoint returned no readable unit records. "
-            "The Oak API response format needs checking before the app can claim the unit is verified."
+        unit_lookup_note = (
+            "The sequence-units response contained no recognisable unit list; "
+            "continuing with a direct lesson lookup for the configured unit slug."
         )
-    if OAK_UNIT not in unit_slugs:
-        raise RuntimeError(
-            f"The expected Animal Farm unit '{OAK_UNIT}' was not found in the Year 10 Edexcel unit list."
+    elif not unit_verified:
+        unit_lookup_note = (
+            "The sequence-units response did not expose the configured unit slug in a "
+            "recognised field; continuing with a direct lesson lookup."
         )
 
     # Step 2: retrieve the unit's lessons. Keep the assessment workbook's established
@@ -101,8 +108,10 @@ def fetch_oak_curriculum(api_key):
             errors.append(f"{slug}: {type(exc).__name__}: {exc}")
 
     return {
-        "unit_verified": (OAK_UNIT in unit_slugs),
+        "unit_verified": unit_verified,
+        "unit_lookup_note": unit_lookup_note,
         "unit_count": len(unit_records),
+        "unit_slug_sample": sorted(x for x in unit_slugs if x)[:20],
         "lesson_count": len(api_lessons),
         "api_lesson_slugs": sorted(api_slugs),
         "expected_lesson_count": len(expected_slugs),
@@ -250,7 +259,14 @@ with st.sidebar:
             oak_error = f"{type(exc).__name__}: {exc}"
     st.subheader("Oak curriculum connection")
     if oak_data:
-        st.success(f"Oak unit verified: {OAK_UNIT}")
+        if oak_data["unit_verified"]:
+            st.success(f"Oak unit verified: {OAK_UNIT}")
+        else:
+            st.warning(f"Direct lesson lookup succeeded, but unit-list matching is inconclusive for {OAK_UNIT}.")
+        if oak_data.get("unit_lookup_note"):
+            st.caption(oak_data["unit_lookup_note"])
+        if oak_data.get("unit_slug_sample"):
+            st.caption("Unit slugs found in sequence response: " + ", ".join(oak_data["unit_slug_sample"]))
         st.write(f"Lessons returned by Oak: **{oak_data['lesson_count']}**")
         st.write(f"Expected lesson slugs matched: **{oak_data['expected_lesson_count'] - len(oak_data['missing_from_api'])}/26**")
         st.write(f"Lesson summaries retrieved: **{len(oak_data['summaries'])}/26**")
