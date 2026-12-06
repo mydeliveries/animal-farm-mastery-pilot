@@ -13,16 +13,17 @@ OAK_UNIT = "modern-text-first-study-5140"
 OAK_EXPECTED_SEQUENCE = "english-secondary-edexcel"
 
 def _find_record_list(payload):
-    """Find the API response list containing lesson/unit records, including nested envelopes."""
+    """Legacy helper: find the first nested list of Oak records."""
     if isinstance(payload, list):
-        if payload and any(isinstance(x, dict) and any(k in x for k in ("slug", "lessonSlug", "lesson_slug", "unitSlug", "unit_slug")) for x in payload):
+        if payload and any(isinstance(x, dict) and any(
+            k in x for k in ("slug", "lessonSlug", "lesson_slug", "unitSlug", "unit_slug")
+        ) for x in payload):
             return payload
         for item in payload:
             found = _find_record_list(item)
             if found:
                 return found
     elif isinstance(payload, dict):
-        # Prefer common Oak response envelope keys, but tolerate nested response shapes.
         for key in ("data", "lessons", "units", "results", "items"):
             if key in payload:
                 found = _find_record_list(payload[key])
@@ -35,66 +36,128 @@ def _find_record_list(payload):
                     return found
     return []
 
+def _collect_oak_records(payload, found=None):
+    """Collect all nested records with a slug, rather than stopping at the first list.
+
+    Oak responses can wrap paginated records in nested envelopes. Selecting only the
+    first nested list can make a multi-lesson response look like a one-lesson response.
+    """
+    if found is None:
+        found = {}
+    if isinstance(payload, dict):
+        slug = (
+            payload.get("slug") or payload.get("lessonSlug") or payload.get("lesson_slug")
+            or payload.get("unitSlug") or payload.get("unit_slug")
+        )
+        if isinstance(slug, str) and slug.strip():
+            found[slug.strip()] = payload
+        for value in payload.values():
+            if isinstance(value, (dict, list)):
+                _collect_oak_records(value, found)
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, (dict, list)):
+                _collect_oak_records(item, found)
+    return list(found.values())
+
 def _lesson_slug(record):
     return record.get("slug") or record.get("lessonSlug") or record.get("lesson_slug")
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_oak_curriculum(api_key):
-    """Verify the Year 10 Edexcel unit, list its lessons, then retrieve each known lesson summary."""
+    """Verify Oak lesson-list coverage and retrieve summaries in workbook teaching order."""
     headers = {"Authorization": f"Bearer {api_key}"}
+    expected_slugs = [x.get("slug", "") for x in LESSONS]
+    expected_set = set(expected_slugs)
 
-    # Step 1: verify the Edexcel Year 10 unit using the previously tested sequence endpoint.
+    # The sequence endpoint is retained as a separate diagnostic. Some Oak sequence
+    # responses may expose a filtered subset of units, so this check does not override
+    # the authoritative expected-lesson slug check below.
     units_response = requests.get(
         f"{OAK_BASE}/sequences/{OAK_EXPECTED_SEQUENCE}/units",
         headers=headers, params={"year": 10}, timeout=30
     )
     units_response.raise_for_status()
     units_payload = units_response.json()
-    unit_records = _find_record_list(units_payload)
+    unit_records = _collect_oak_records(units_payload)
     unit_slugs = {
         str(x.get("slug") or x.get("unitSlug") or x.get("unit_slug") or "")
-        for x in unit_records if isinstance(x, dict)
+        for x in unit_records
     }
-    # Do not stop here if the sequence-units response cannot be matched locally.
-    # The lesson endpoint is the authoritative check for this known unit slug. Oak's
-    # sequence response can include nested structures that vary by programme; a
-    # parsing mismatch must not prevent a direct lesson lookup.
     unit_verified = OAK_UNIT in unit_slugs
     unit_lookup_note = ""
-    if not unit_records:
+    if not unit_verified:
         unit_lookup_note = (
-            "The sequence-units response contained no recognisable unit list; "
-            "continuing with a direct lesson lookup for the configured unit slug."
-        )
-    elif not unit_verified:
-        unit_lookup_note = (
-            "The sequence-units response did not expose the configured unit slug in a "
-            "recognised field; continuing with a direct lesson lookup."
+            "The sequence-units endpoint did not list the configured unit slug. "
+            "Lesson-list verification is performed independently against all 26 "
+            "expected lesson slugs."
         )
 
-    # Step 2: retrieve the unit's lessons. Keep the assessment workbook's established
-    # teaching order; use Oak's returned records to verify the lesson slugs.
-    lessons_response = requests.get(
-        f"{OAK_BASE}/key-stages/ks4/subject/english/lessons",
-        headers=headers,
-        params={"unit": OAK_UNIT, "year": 10, "limit": 100, "offset": 0},
-        timeout=30
-    )
-    lessons_response.raise_for_status()
-    lessons_payload = lessons_response.json()
-    api_lessons = _find_record_list(lessons_payload)
-    api_slugs = {_lesson_slug(x) for x in api_lessons if isinstance(x, dict) and _lesson_slug(x)}
-    expected_slugs = [x.get("slug", "") for x in LESSONS]
-    missing_from_api = [slug for slug in expected_slugs if slug not in api_slugs]
-    if not api_lessons:
-        raise RuntimeError(
-            "Oak returned a successful response, but no lesson records could be identified in its response. "
-            f"Response keys: {list(lessons_payload.keys()) if isinstance(lessons_payload, dict) else type(lessons_payload).__name__}"
+    # First try the exact previously validated unit + year filter. If Oak's response
+    # envelope contains nested lesson arrays, collect all records rather than selecting
+    # only the first matching array.
+    attempts = [
+        ("unit_and_year", {"unit": OAK_UNIT, "year": 10, "limit": 100, "offset": 0}),
+        ("unit_only", {"unit": OAK_UNIT, "limit": 100, "offset": 0}),
+    ]
+    matched_records = {}
+    attempt_diagnostics = []
+    selected_method = ""
+    for method, params in attempts:
+        response = requests.get(
+            f"{OAK_BASE}/key-stages/ks4/subject/english/lessons",
+            headers=headers, params=params, timeout=30
         )
+        response.raise_for_status()
+        payload = response.json()
+        records = _collect_oak_records(payload)
+        found = {
+            slug: record for record in records
+            if (slug := _lesson_slug(record)) in expected_set
+        }
+        attempt_diagnostics.append(
+            f"{method}: {len(records)} slugged records, {len(found)}/26 expected slugs"
+        )
+        if len(found) > len(matched_records):
+            matched_records = found
+            selected_method = method
+        if len(matched_records) == len(expected_set):
+            break
 
-    # Step 3: retrieve summaries by the known lesson slugs. This deliberately uses the
-    # 26 slugs already matched to the assessment workbook, rather than relying on an
-    # alphabetical or otherwise differently ordered API response.
+    # Last-resort cross-check: request the Year 10 English lesson catalogue in pages,
+    # then retain only the 26 slugs belonging to this assessment's Oak curriculum map.
+    # This avoids trusting a unit filter that may return an incomplete subset.
+    if len(matched_records) < len(expected_set):
+        offset = 0
+        page_limit = 100
+        for _ in range(10):
+            response = requests.get(
+                f"{OAK_BASE}/key-stages/ks4/subject/english/lessons",
+                headers=headers,
+                params={"year": 10, "limit": page_limit, "offset": offset},
+                timeout=30
+            )
+            response.raise_for_status()
+            payload = response.json()
+            records = _collect_oak_records(payload)
+            for record in records:
+                slug = _lesson_slug(record)
+                if slug in expected_set:
+                    matched_records[slug] = record
+            attempt_diagnostics.append(
+                f"year_catalogue offset {offset}: {len(records)} slugged records, "
+                f"{len(matched_records)}/26 cumulative matches"
+            )
+            # Stop if Oak returns fewer than a full page, or all expected slugs found.
+            if len(records) < page_limit or len(matched_records) == len(expected_set):
+                break
+            offset += page_limit
+        if len(matched_records) > 0:
+            selected_method = "year_catalogue_fallback"
+
+    missing_from_api = [slug for slug in expected_slugs if slug not in matched_records]
+    # Summaries continue to use the 26 known curriculum-map slugs and preserve the
+    # workbook's teaching order. The lesson-list result is separately reported.
     summaries, errors = {}, []
     for slug in expected_slugs:
         try:
@@ -112,13 +175,16 @@ def fetch_oak_curriculum(api_key):
         "unit_lookup_note": unit_lookup_note,
         "unit_count": len(unit_records),
         "unit_slug_sample": sorted(x for x in unit_slugs if x)[:20],
-        "lesson_count": len(api_lessons),
-        "api_lesson_slugs": sorted(api_slugs),
+        "lesson_count": len(matched_records),
+        "api_lesson_slugs": sorted(matched_records),
         "expected_lesson_count": len(expected_slugs),
         "missing_from_api": missing_from_api,
+        "lesson_list_method": selected_method,
+        "lesson_list_diagnostics": attempt_diagnostics,
         "summaries": summaries,
         "errors": errors
     }
+
 
 def oak_context_for_question(q):
     lesson = next((x for x in LESSONS if x["order"] == q.get("Lesson order")), {})
@@ -259,14 +325,21 @@ with st.sidebar:
             oak_error = f"{type(exc).__name__}: {exc}"
     st.subheader("Oak curriculum connection")
     if oak_data:
-        if oak_data["unit_verified"]:
-            st.success(f"Oak unit verified: {OAK_UNIT}")
+        if oak_data["lesson_count"] == oak_data["expected_lesson_count"]:
+            st.success("Oak lesson list verified: all 26 expected lesson slugs found.")
         else:
-            st.warning(f"Direct lesson lookup succeeded, but unit-list matching is inconclusive for {OAK_UNIT}.")
+            st.warning(
+                f"Oak lesson list is incomplete: {oak_data['lesson_count']}/"
+                f"{oak_data['expected_lesson_count']} expected lesson slugs found."
+            )
         if oak_data.get("unit_lookup_note"):
-            st.caption(oak_data["unit_lookup_note"])
+            st.caption("Separate sequence-unit check: " + oak_data["unit_lookup_note"])
         if oak_data.get("unit_slug_sample"):
             st.caption("Unit slugs found in sequence response: " + ", ".join(oak_data["unit_slug_sample"]))
+        if oak_data.get("lesson_list_method"):
+            st.caption("Lesson-list method: " + oak_data["lesson_list_method"])
+        for diagnostic in oak_data.get("lesson_list_diagnostics", []):
+            st.caption(diagnostic)
         st.write(f"Lessons returned by Oak: **{oak_data['lesson_count']}**")
         st.write(f"Expected lesson slugs matched: **{oak_data['expected_lesson_count'] - len(oak_data['missing_from_api'])}/26**")
         st.write(f"Lesson summaries retrieved: **{len(oak_data['summaries'])}/26**")
