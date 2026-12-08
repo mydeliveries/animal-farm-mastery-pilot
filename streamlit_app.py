@@ -343,6 +343,62 @@ def build_outcome_evidence(dataframe):
     )
     return summary
 
+
+def build_misconception_evidence(dataframe):
+    """Group recorded AI-identified misconceptions for teacher review.
+
+    Repetition means the same normalised description was recorded more than once.
+    It is a review signal, not proof of a persistent misconception.
+    """
+    required = {"student_code", "learning_outcome", "question_id", "misconception"}
+    missing = required - set(dataframe.columns)
+    if missing:
+        raise ValueError("Missing required columns: " + ", ".join(sorted(missing)))
+
+    df = dataframe.copy()
+    df["student_code"] = df["student_code"].astype(str).str.strip()
+    df["learning_outcome"] = df["learning_outcome"].astype(str).str.strip()
+    df["question_id"] = df["question_id"].astype(str).str.strip()
+    df["misconception"] = df["misconception"].astype(str).str.strip()
+
+    excluded = {"", "none", "no misconception", "no misconception identified",
+                "not assessed", "not identified", "n/a", "na", "null"}
+    df = df[
+        df["student_code"].ne("")
+        & df["learning_outcome"].ne("")
+        & df["question_id"].ne("")
+        & ~df["misconception"].str.casefold().isin(excluded)
+    ].copy()
+
+    if df.empty:
+        return pd.DataFrame()
+
+    # Exact case/whitespace-normalised grouping only; do not imply semantic AI clustering.
+    df["_misconception_key"] = (
+        df["misconception"].str.casefold().str.replace(r"\s+", " ", regex=True).str.strip()
+    )
+    group_cols = ["student_code", "learning_outcome", "_misconception_key"]
+    if "lesson_order" in df.columns:
+        group_cols.insert(1, "lesson_order")
+
+    grouped = df.groupby(group_cols, dropna=False).agg(
+        misconception=("misconception", "first"),
+        recorded_instances=("question_id", "count"),
+        distinct_questions=("question_id", "nunique"),
+        questions=("question_id", lambda values: ", ".join(dict.fromkeys(values))),
+        latest_evidence=("timestamp", "max") if "timestamp" in df.columns else ("question_id", "last"),
+    ).reset_index()
+
+    grouped["review_signal"] = grouped["recorded_instances"].apply(
+        lambda n: "Repeated description — review recommended" if n > 1
+        else "Single recorded instance — monitor"
+    )
+    grouped = grouped.drop(columns=["_misconception_key"])
+    return grouped.sort_values(
+        ["recorded_instances", "student_code", "learning_outcome"],
+        ascending=[False, True, True]
+    ).reset_index(drop=True)
+
 # Validate that the embedded assessment bank still matches the supplied 135-question workbook.
 _question_ids = [q.get("Question ID") for q in QUESTIONS]
 _lesson_orders = {lesson.get("order") for lesson in LESSONS}
@@ -564,6 +620,41 @@ elif page == "Teacher review and marking":
                 )
         except Exception as exc:
             st.error(f"Could not build the evidence overview: {type(exc).__name__}: {exc}")
+
+    st.divider()
+    st.subheader("Misconception and reteaching tracker")
+    st.write(
+        "Upload saved marked-results CSV files to group recorded misconception descriptions "
+        "by student and learning outcome. Repeated descriptions are prompts for teacher review, "
+        "not automatic diagnoses or mastery decisions."
+    )
+    misconception_upload = st.file_uploader(
+        "Upload marked-results CSV for misconception tracking",
+        type=["csv"],
+        key="misconception_evidence_csv"
+    )
+    if misconception_upload is not None:
+        try:
+            misconception_df = pd.read_csv(misconception_upload).fillna("")
+            misconception_summary = build_misconception_evidence(misconception_df)
+            if misconception_summary.empty:
+                st.info("No usable misconception descriptions were found. Check that the CSV includes student_code, learning_outcome, question_id and misconception columns.")
+            else:
+                st.dataframe(misconception_summary, use_container_width=True)
+                st.download_button(
+                    "Download misconception and reteaching report",
+                    misconception_summary.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="animal_farm_misconception_reteaching_report.csv",
+                    mime="text/csv",
+                    key="download_misconception_report"
+                )
+                st.caption(
+                    "Descriptions are grouped only when their wording matches after case and whitespace normalisation. "
+                    "Different wording for the same underlying idea will not be merged automatically. "
+                    "Teachers should inspect the original answers before deciding on reteaching."
+                )
+        except Exception as exc:
+            st.error(f"Could not build the misconception tracker: {type(exc).__name__}: {exc}")
 
 else:
     st.header("About this pilot")
