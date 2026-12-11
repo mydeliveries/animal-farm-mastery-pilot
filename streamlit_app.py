@@ -399,6 +399,222 @@ def build_misconception_evidence(dataframe):
         ascending=[False, True, True]
     ).reset_index(drop=True)
 
+
+def build_mastery_profiles(dataframe):
+    """Create transparent, evidence-led profiles without automatically awarding mastery."""
+    required = {"student_code", "learning_outcome", "question_id", "score"}
+    missing = required - set(dataframe.columns)
+    if missing:
+        raise ValueError("Missing required columns: " + ", ".join(sorted(missing)))
+
+    df = dataframe.copy()
+    for column in ["student_code", "learning_outcome", "question_id"]:
+        df[column] = df[column].astype(str).str.strip()
+
+    df["score"] = pd.to_numeric(df["score"], errors="coerce")
+    df = df.dropna(subset=["score"])
+    df = df[
+        df["score"].between(0, 3)
+        & df["student_code"].ne("")
+        & df["learning_outcome"].ne("")
+        & df["question_id"].ne("")
+    ].copy()
+
+    if df.empty:
+        return pd.DataFrame()
+
+    optional_columns = [
+        "stage", "timestamp", "confidence", "criterion_evidence",
+        "strengths", "gaps", "misconception", "depth_evidence",
+        "application_evidence", "misconception_resolution"
+    ]
+    for column in optional_columns:
+        if column not in df.columns:
+            df[column] = ""
+
+    def meaningful_values(series):
+        excluded = {
+            "", "none", "no", "no misconception", "no misconception identified",
+            "not assessed", "not identified", "n/a", "na", "null"
+        }
+        values = []
+        for value in series:
+            value = str(value).strip()
+            if value and value.casefold() not in excluded and value not in values:
+                values.append(value)
+        return values
+
+    profiles = []
+    group_columns = ["student_code", "learning_outcome"]
+    if "lesson_order" in df.columns:
+        group_columns.insert(1, "lesson_order")
+
+    for group_key, group in df.groupby(group_columns, dropna=False, sort=False):
+        if len(group_columns) == 3:
+            student_code, lesson_order, learning_outcome = group_key
+        else:
+            student_code, learning_outcome = group_key
+            lesson_order = ""
+
+        scores = group["score"].astype(float)
+        distinct_questions = int(group["question_id"].nunique())
+        low_count = int((scores < 2).sum())
+        secure_count = int((scores >= 2).sum())
+
+        if distinct_questions < 2:
+            consistency = "Insufficient breadth: only one distinct question"
+        elif low_count and secure_count:
+            consistency = "Mixed performance across recorded responses"
+        elif low_count:
+            consistency = "Developing performance across recorded responses"
+        else:
+            consistency = "Consistent scores of 2–3 across represented questions"
+
+        if low_count:
+            accuracy_pattern = (
+                f"{secure_count} response(s) scored 2–3; "
+                f"{low_count} response(s) scored 0–1"
+            )
+        else:
+            accuracy_pattern = (
+                f"All {secure_count} recorded response(s) scored 2–3"
+            )
+
+        stages = group["stage"].astype(str)
+        delayed_mask = stages.str.contains(
+            r"delayed|retrieval", case=False, regex=True, na=False
+        )
+        delayed = group[delayed_mask]
+        if delayed.empty:
+            delayed_status = "Not yet evidenced: no delayed retrieval response identified"
+        else:
+            delayed_secure = int(
+                pd.to_numeric(delayed["score"], errors="coerce").ge(2).sum()
+            )
+            delayed_status = (
+                f"{len(delayed)} delayed/retrieval response(s); "
+                f"{delayed_secure} scored 2–3"
+            )
+
+        misconceptions = meaningful_values(group["misconception"])
+        if misconceptions:
+            misconception_status = "Recorded — teacher should check subsequent correction"
+            misconception_text = " | ".join(misconceptions)
+        else:
+            misconception_status = "No misconception recorded in supplied results"
+            misconception_text = ""
+
+        depth_values = meaningful_values(group["depth_evidence"])
+        application_values = meaningful_values(group["application_evidence"])
+        resolution_values = meaningful_values(group["misconception_resolution"])
+
+        depth_status = (
+            "Evidence supplied: " + " | ".join(depth_values)
+            if depth_values else
+            "Not separately captured — teacher review of answers required"
+        )
+        application_status = (
+            "Evidence supplied: " + " | ".join(application_values)
+            if application_values else
+            "Not separately captured — teacher review of answers required"
+        )
+        resolution_status = (
+            "Recorded: " + " | ".join(resolution_values)
+            if resolution_values else
+            "Not confirmed — a later successful response alone is not proof of correction"
+        )
+
+        if low_count:
+            recommendation = (
+                "Reinforce the identified gaps, then collect another independent response"
+            )
+        elif distinct_questions < 2:
+            recommendation = (
+                "Collect evidence from a different question before making a judgement"
+            )
+        elif delayed.empty:
+            recommendation = (
+                "Schedule a delayed retrieval check before considering mastery"
+            )
+        else:
+            delayed_low = pd.to_numeric(
+                delayed["score"], errors="coerce"
+            ).lt(2).any()
+            if delayed_low:
+                recommendation = (
+                    "Revisit the learning and collect further delayed evidence"
+                )
+            else:
+                recommendation = (
+                    "Ready for teacher review; mastery is not awarded automatically"
+                )
+
+        confidence_values = meaningful_values(group["confidence"])
+        strengths_values = meaningful_values(group["strengths"])
+        gaps_values = meaningful_values(group["gaps"])
+        criterion_values = meaningful_values(group["criterion_evidence"])
+
+        profiles.append({
+            "student_code": student_code,
+            "lesson_order": lesson_order,
+            "learning_outcome": learning_outcome,
+            "responses_recorded": int(len(group)),
+            "distinct_questions": distinct_questions,
+            "mean_score_out_of_3": round(float(scores.mean()), 2),
+            "lowest_score": float(scores.min()),
+            "highest_score": float(scores.max()),
+            "accuracy_evidence": accuracy_pattern,
+            "consistency_evidence": consistency,
+            "depth_of_understanding": depth_status,
+            "application_and_transfer": application_status,
+            "misconceptions_recorded": misconception_text,
+            "misconception_resolution": resolution_status,
+            "misconception_review_status": misconception_status,
+            "delayed_retrieval_evidence": delayed_status,
+            "AI_confidence_records": " | ".join(confidence_values),
+            "strengths_recorded": " | ".join(strengths_values),
+            "gaps_recorded": " | ".join(gaps_values),
+            "criteria_evidence": " | ".join(criterion_values),
+            "progression_recommendation": recommendation,
+            "teacher_judgement": "",
+            "teacher_notes": ""
+        })
+
+    return pd.DataFrame(profiles)
+
+
+def restore_mastery_judgements(profiles, saved_judgements):
+    """Restore teacher decisions from a previously exported judgement CSV."""
+    if profiles.empty or saved_judgements.empty:
+        return profiles
+
+    keys = ["student_code", "learning_outcome"]
+    if not set(keys).issubset(saved_judgements.columns):
+        return profiles
+
+    saved = saved_judgements.copy()
+    for column in keys:
+        saved[column] = saved[column].astype(str).str.strip()
+
+    keep = keys + [
+        column for column in ["teacher_judgement", "teacher_notes"]
+        if column in saved.columns
+    ]
+    saved = saved[keep].drop_duplicates(keys, keep="last")
+
+    result = profiles.drop(
+        columns=["teacher_judgement", "teacher_notes"], errors="ignore"
+    ).merge(saved, on=keys, how="left")
+
+    for column in ["teacher_judgement", "teacher_notes"]:
+        if column not in result.columns:
+            result[column] = ""
+        result[column] = result[column].fillna("")
+
+    return result
+
+
+
 # Validate that the embedded assessment bank still matches the supplied 135-question workbook.
 _question_ids = [q.get("Question ID") for q in QUESTIONS]
 _lesson_orders = {lesson.get("order") for lesson in LESSONS}
@@ -655,6 +871,189 @@ elif page == "Teacher review and marking":
                 )
         except Exception as exc:
             st.error(f"Could not build the misconception tracker: {type(exc).__name__}: {exc}")
+
+
+    st.divider()
+    st.header("Mastery unit")
+    st.write(
+        "Build a student profile for each Oak learning outcome using saved marked "
+        "responses. The profile separates recorded evidence from dimensions that "
+        "still require teacher review. It does not award mastery automatically."
+    )
+
+    mastery_results_upload = st.file_uploader(
+        "Upload a merged marked-results CSV",
+        type=["csv"],
+        key="mastery_unit_results_upload"
+    )
+    mastery_judgements_upload = st.file_uploader(
+        "Optionally upload a previously saved teacher-judgements CSV",
+        type=["csv"],
+        key="mastery_unit_judgements_upload"
+    )
+
+    if mastery_results_upload is not None:
+        try:
+            mastery_source_df = pd.read_csv(mastery_results_upload).fillna("")
+            mastery_profiles = build_mastery_profiles(mastery_source_df)
+
+            if mastery_judgements_upload is not None:
+                saved_judgements_df = pd.read_csv(
+                    mastery_judgements_upload
+                ).fillna("")
+                mastery_profiles = restore_mastery_judgements(
+                    mastery_profiles, saved_judgements_df
+                )
+
+            if mastery_profiles.empty:
+                st.warning(
+                    "No usable scored evidence was found. The CSV must contain "
+                    "student_code, learning_outcome, question_id and score."
+                )
+            else:
+                st.subheader("Evidence profiles")
+                student_codes = sorted(
+                    mastery_profiles["student_code"].astype(str).unique().tolist()
+                )
+                selected_mastery_student = st.selectbox(
+                    "Select student",
+                    student_codes,
+                    key="mastery_unit_student_select"
+                )
+
+                selected_profiles = mastery_profiles[
+                    mastery_profiles["student_code"].astype(str)
+                    == selected_mastery_student
+                ].copy()
+
+                st.dataframe(
+                    selected_profiles.drop(
+                        columns=["teacher_judgement", "teacher_notes"],
+                        errors="ignore"
+                    ),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.subheader("Teacher review and judgement")
+                st.caption(
+                    "Choose a judgement for each learning outcome. These decisions "
+                    "are saved only when you download the CSV; upload that file "
+                    "again alongside later results to restore them."
+                )
+
+                judgement_choices = [
+                    "Not yet demonstrated",
+                    "Developing",
+                    "Secure — awaiting further evidence",
+                    "Mastery confirmed by teacher"
+                ]
+                edited_rows = []
+
+                for row_number, (_, profile) in enumerate(
+                    selected_profiles.iterrows()
+                ):
+                    outcome = str(profile["learning_outcome"])
+                    with st.expander(outcome, expanded=False):
+                        st.write(
+                            "**Progression recommendation:** "
+                            + str(profile["progression_recommendation"])
+                        )
+                        st.write(
+                            "**Accuracy:** " + str(profile["accuracy_evidence"])
+                        )
+                        st.write(
+                            "**Consistency:** " + str(profile["consistency_evidence"])
+                        )
+                        st.write(
+                            "**Depth:** " + str(profile["depth_of_understanding"])
+                        )
+                        st.write(
+                            "**Application:** " + str(profile["application_and_transfer"])
+                        )
+                        st.write(
+                            "**Delayed retrieval:** "
+                            + str(profile["delayed_retrieval_evidence"])
+                        )
+                        st.write(
+                            "**Misconception review:** "
+                            + str(profile["misconception_review_status"])
+                        )
+                        if str(profile["misconceptions_recorded"]).strip():
+                            st.write(
+                                "**Recorded misconceptions:** "
+                                + str(profile["misconceptions_recorded"])
+                            )
+                        if str(profile["misconception_resolution"]).strip():
+                            st.write(
+                                "**Correction evidence:** "
+                                + str(profile["misconception_resolution"])
+                            )
+
+                        old_judgement = str(profile.get("teacher_judgement", ""))
+                        default_choice = (
+                            judgement_choices.index(old_judgement)
+                            if old_judgement in judgement_choices else 0
+                        )
+                        judgement = st.selectbox(
+                            "Teacher judgement",
+                            judgement_choices,
+                            index=default_choice,
+                            key=f"mastery_judgement_{row_number}"
+                        )
+                        notes = st.text_area(
+                            "Teacher notes / evidence supporting the judgement",
+                            value=str(profile.get("teacher_notes", "")),
+                            key=f"mastery_notes_{row_number}"
+                        )
+
+                        edited = profile.to_dict()
+                        edited["teacher_judgement"] = judgement
+                        edited["teacher_notes"] = notes
+                        edited_rows.append(edited)
+
+                if edited_rows:
+                    edited_profiles = pd.DataFrame(edited_rows)
+                    st.download_button(
+                        "Download this student's mastery profile and judgements",
+                        edited_profiles.to_csv(index=False).encode("utf-8-sig"),
+                        file_name=(
+                            "mastery_profile_"
+                            + selected_mastery_student.replace(" ", "_")
+                            + ".csv"
+                        ),
+                        mime="text/csv",
+                        key="mastery_unit_download_student"
+                    )
+
+                st.download_button(
+                    "Download all students' evidence profiles",
+                    mastery_profiles.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="animal_farm_all_mastery_evidence.csv",
+                    mime="text/csv",
+                    key="mastery_unit_download_all"
+                )
+
+                st.info(
+                    "Mastery is confirmed by a teacher, not by a percentage or "
+                    "automatic threshold. Depth, transfer and misconception "
+                    "correction are shown as unverified when the uploaded results "
+                    "do not contain explicit evidence for those dimensions. "
+                    "Delayed retrieval is identified from assessment-stage labels "
+                    "containing 'delayed' or 'retrieval'."
+                )
+        except Exception as exc:
+            st.error(
+                "The mastery unit could not process this CSV: "
+                + type(exc).__name__ + ": " + str(exc)
+            )
+    else:
+        st.info(
+            "Upload the marked-results CSV exported from the student or teacher "
+            "marking section. For evidence across sessions, combine the saved "
+            "marked-results CSV files into one CSV before uploading."
+        )
+
 
 else:
     st.header("About this pilot")
